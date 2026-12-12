@@ -1,0 +1,215 @@
+name: Normal Remotion Video Render
+
+on:
+  push:
+    paths:
+      - "uploads/**"
+      - ".github/workflows/normal-render.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: false
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg unzip
+
+      - name: Prepare folders
+        run: |
+          mkdir -p uploads videos logs temp
+
+      - name: Render all ZIP projects
+        shell: bash
+        run: |
+          set +e
+
+          shopt -s nullglob
+          zips=()
+
+          while IFS= read -r -d '' file; do
+            zips+=("$file")
+          done < <(find uploads -type f -iname "*.zip" -print0)
+
+          if [ ${#zips[@]} -eq 0 ]; then
+            echo "No ZIP files found in uploads/"
+            exit 1
+          fi
+
+          FAILED=0
+          INDEX=0
+
+          for ZIP in "${zips[@]}"; do
+            INDEX=$((INDEX + 1))
+
+            NAME=$(basename "$ZIP" .zip)
+            SAFE_NAME=$(echo "$NAME" | tr -cd 'a-zA-Z0-9_-')
+            PROJECT_ID="${INDEX}_${SAFE_NAME}"
+
+            EXTRACT_DIR="$GITHUB_WORKSPACE/temp/$PROJECT_ID"
+            OUTPUT="$GITHUB_WORKSPACE/videos/$PROJECT_ID.mp4"
+            LOG="$GITHUB_WORKSPACE/logs/$PROJECT_ID.log"
+
+            mkdir -p "$EXTRACT_DIR"
+
+            echo "=================================="
+            echo "Processing: $ZIP"
+            echo "=================================="
+
+            if ! unzip -q "$ZIP" -d "$EXTRACT_DIR"; then
+              echo "ZIP extraction failed" | tee "$LOG"
+              FAILED=1
+              continue
+            fi
+
+            PROJECT_ROOT=""
+
+            while IFS= read -r -d '' PACKAGE; do
+              if node -e '
+                const p = require(process.argv[1]);
+                process.exit(
+                  p.scripts?.render &&
+                  (p.dependencies?.remotion ||
+                   p.devDependencies?.remotion) ? 0 : 1
+                );
+              ' "$PACKAGE"; then
+                PROJECT_ROOT=$(dirname "$PACKAGE")
+                break
+              fi
+            done < <(find "$EXTRACT_DIR" -name package.json -not -path "*/node_modules/*" -print0)
+
+            if [ -z "$PROJECT_ROOT" ]; then
+              echo "No valid Remotion project found" | tee "$LOG"
+              FAILED=1
+              continue
+            fi
+
+            echo "Project root: $PROJECT_ROOT"
+
+            cd "$PROJECT_ROOT"
+
+            if [ ! -f tsconfig.json ]; then
+              echo '{"compilerOptions":{"target":"ES2020","module":"ESNext","moduleResolution":"Bundler","jsx":"react-jsx","strict":false,"skipLibCheck":true,"esModuleInterop":true,"allowSyntheticDefaultImports":true}}' > tsconfig.json
+            fi
+
+            echo "Installing dependencies..."
+
+            if [ -f package-lock.json ]; then
+              npm ci 2>&1 | tee -a "$LOG" || npm install 2>&1 | tee -a "$LOG"
+            else
+              npm install 2>&1 | tee -a "$LOG"
+            fi
+
+            if [ ${PIPESTATUS[0]} -ne 0 ]; then
+              echo "Dependency installation failed" | tee -a "$LOG"
+              FAILED=1
+              continue
+            fi
+
+            echo "Preparing render command..."
+
+            python3 - <<'PY'
+          import json
+          import shlex
+          import sys
+
+          path = "package.json"
+
+          with open(path, "r", encoding="utf-8") as f:
+              data = json.load(f)
+
+          script = data.get("scripts", {}).get("render")
+
+          if not script:
+              raise SystemExit("No render script found")
+
+          tokens = shlex.split(script)
+
+          try:
+              index = tokens.index("render")
+          except ValueError:
+              raise SystemExit("Render command not recognized")
+
+          output_index = index + 3
+
+          if output_index < len(tokens) and not tokens[output_index].startswith("-"):
+              del tokens[output_index]
+
+          data["scripts"]["render"] = shlex.join(tokens)
+
+          with open(path, "w", encoding="utf-8") as f:
+              json.dump(data, f, indent=2)
+
+          print("Updated render script:", data["scripts"]["render"])
+          PY
+
+            if [ $? -ne 0 ]; then
+              echo "Could not prepare render script" | tee -a "$LOG"
+              FAILED=1
+              continue
+            fi
+
+            echo "Ensuring Remotion browser..."
+
+            npx remotion browser ensure 2>&1 | tee -a "$LOG"
+
+            if [ ${PIPESTATUS[0]} -ne 0 ]; then
+              echo "Browser setup failed" | tee -a "$LOG"
+              FAILED=1
+              continue
+            fi
+
+            echo "Starting FINAL render..."
+
+            npm run render -- --output="$OUTPUT" 2>&1 | tee -a "$LOG"
+
+            if [ ${PIPESTATUS[0]} -eq 0 ] && [ -s "$OUTPUT" ]; then
+              echo "SUCCESS: $OUTPUT" | tee -a "$LOG"
+            else
+              echo "RENDER FAILED: $PROJECT_ID" | tee -a "$LOG"
+              FAILED=1
+            fi
+
+            cd "$GITHUB_WORKSPACE"
+          done
+
+          if [ "$FAILED" -ne 0 ]; then
+            echo "Some projects failed. Check logs artifact."
+            exit 1
+          fi
+
+          echo "All projects completed successfully!"
+
+      - name: Upload Final MP4 videos
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Final-Remotion-Videos
+          path: videos/*.mp4
+          if-no-files-found: ignore
+          retention-days: 14
+          compression-level: 0
+
+      - name: Upload render logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Remotion-Render-Logs
+          path: logs/
+          if-no-files-found: ignore
+          retention-days: 14
